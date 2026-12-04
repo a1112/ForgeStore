@@ -107,15 +107,28 @@ def inspect(archive: tarfile.TarFile) -> tuple[dict, dict]:
     return manifest, by_name
 
 
-def ensure_real_parents(root: Path, destination: Path) -> None:
+def check_directory_path(root: Path, directory: Path, files: set[Path]) -> None:
     current = root
     if current.is_symlink():
         raise ValueError("rootfs is a symlink")
-    for part in destination.relative_to(root).parts[:-1]:
+    for part in directory.relative_to(root).parts:
         current = current / part
-        if current.is_symlink() or (current.exists() and not current.is_dir()):
+        if current in files or current.is_symlink() or (current.exists() and not current.is_dir()):
             raise ValueError("bundle parent is not a real directory")
-        current.mkdir(exist_ok=True)
+
+
+def check_file_destination(root: Path, destination: Path, files: set[Path]) -> None:
+    check_directory_path(root, destination.parent, files)
+    if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+        raise ValueError("bundle destination is not a regular file")
+
+
+def check_enable_link(path: Path) -> None:
+    if path.is_symlink():
+        if os.readlink(path) != UNIT:
+            raise ValueError("existing user service enable link differs")
+    elif path.exists():
+        raise ValueError("existing user service enable path is not a link")
 
 
 def install(bundle: Path, rootfs: Path) -> dict:
@@ -124,12 +137,27 @@ def install(bundle: Path, rootfs: Path) -> dict:
     bundle_sha = sha256(bundle)
     with tarfile.open(bundle, "r:gz") as archive:
         manifest, members = inspect(archive)
-        for record in manifest["files"]:
-            name = safe_path(record["path"])
-            destination = rootfs / name
-            ensure_real_parents(rootfs, destination)
-            if destination.is_symlink() or (destination.exists() and not destination.is_file()):
-                raise ValueError("bundle destination is not a regular file")
+        destinations = {rootfs / safe_path(record["path"]): record for record in manifest["files"]}
+        files = set(destinations)
+        enable = rootfs / ENABLE
+        ostree_directories = []
+        for version in ("repo-v1", "repo-v2"):
+            repository = rootfs / "usr/share/forge-store/flatpak" / version
+            config = repository / "config"
+            if config in files or config.is_file():
+                ostree_directories.extend(repository / relative for relative in OSTREE_EMPTY_DIRS)
+
+        # Check the whole layout before replacing an existing image file.
+        for destination in destinations:
+            check_file_destination(rootfs, destination, files)
+        for directory in (*ostree_directories, enable.parent):
+            check_directory_path(rootfs, directory, files)
+        check_enable_link(enable)
+
+        for destination, record in destinations.items():
+            name = destination.relative_to(rootfs).as_posix()
+            check_file_destination(rootfs, destination, files)
+            destination.parent.mkdir(parents=True, exist_ok=True)
             stream = archive.extractfile(members[name])
             if stream is None:
                 raise ValueError("bundle member unreadable")
@@ -149,24 +177,15 @@ def install(bundle: Path, rootfs: Path) -> dict:
                 raise ValueError("post-install file verification failed")
             if os.name != "nt" and stat.S_IMODE(destination.stat().st_mode) != int(record["mode"], 8):
                 raise ValueError("post-install mode verification failed")
-    for version in ("repo-v1", "repo-v2"):
-        repository = rootfs / "usr/share/forge-store/flatpak" / version
-        if (repository / "config").is_file():
-            for relative in OSTREE_EMPTY_DIRS:
-                directory = repository / relative
-                ensure_real_parents(rootfs, directory / ".path-check")
-                if directory.is_symlink() or not directory.is_dir():
-                    raise ValueError("OSTree directory is linked or absent")
-                if os.name != "nt":
-                    directory.chmod(0o755)
-    enable = rootfs / ENABLE
-    ensure_real_parents(rootfs, enable)
-    if enable.is_symlink():
-        if os.readlink(enable) != UNIT:
-            raise ValueError("existing user service enable link differs")
-    elif enable.exists():
-        raise ValueError("existing user service enable path is not a link")
-    else:
+    for directory in ostree_directories:
+        check_directory_path(rootfs, directory, files)
+        directory.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            directory.chmod(0o755)
+    check_directory_path(rootfs, enable.parent, files)
+    check_enable_link(enable)
+    if not enable.is_symlink():
+        enable.parent.mkdir(parents=True, exist_ok=True)
         enable.symlink_to(UNIT)
     receipt = {"schemaVersion": 1, "bundleSha256": bundle_sha,
                "sourceCommit": manifest["sourceCommit"], "files": manifest["files"],

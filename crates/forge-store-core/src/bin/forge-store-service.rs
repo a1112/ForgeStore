@@ -20,7 +20,9 @@ mod linux {
     };
     use forge_store_core::cache::VerifiedCache;
     use forge_store_core::catalogue::{AppEntry, Catalog, Delivery};
-    use forge_store_core::queue::{Action, Backend, Job, JobQueue, JobState};
+    use forge_store_core::queue::{
+        Action, Backend, Job, JobQueue, JobState, QueueError, WorkerOutcome,
+    };
     use forge_store_core::service_api::{parse_request, response, StoreRequest, MAX_LINE_BYTES};
     use forge_store_core::trusted_catalogue::TrustedCatalogue;
     use serde_json::{json, Value};
@@ -230,21 +232,15 @@ mod linux {
                 Ok(json!({"jobId":job.id}))
             }
             StoreRequest::Cancel { job_id, .. } => {
-                let job = store
-                    .queue
-                    .get(&job_id)
-                    .map_err(|_| ("internal", "Queue unavailable"))?
-                    .ok_or(("not-found", "Job not found"))?;
-                if job.backend == Backend::ForgePackage && job.state == JobState::Running {
-                    return Err((
+                store.queue.cancel(&job_id).map_err(|error| match error {
+                    QueueError::JobNotFound => ("not-found", "Job not found"),
+                    QueueError::PackageTransactionRunning => (
                         "unsupported",
                         "Package transaction cannot be cancelled after starting",
-                    ));
-                }
-                store
-                    .queue
-                    .cancel(&job_id)
-                    .map_err(|_| ("conflict", "Job is not cancellable"))?;
+                    ),
+                    QueueError::InvalidTransition => ("conflict", "Job is not cancellable"),
+                    _ => ("internal", "Queue unavailable"),
+                })?;
                 if let Ok(guard) = store.running.lock() {
                     if let Some((id, token)) = guard.as_ref() {
                         if id == &job_id {
@@ -266,11 +262,11 @@ mod linux {
     }
 
     async fn snapshot(store: &Store) -> Result<Value, (&'static str, &'static str)> {
-        let (recent, jobs_has_more) = store
+        let (visible, jobs_has_more) = store
             .queue
             .list_recent(64)
             .map_err(|_| ("storage", "Job database is unavailable"))?;
-        let jobs = recent
+        let jobs = visible
             .into_iter()
             .map(|job| {
                 json!({
@@ -432,11 +428,10 @@ mod linux {
                         register_running_token(&store.queue, &store.running, &job, &token)
                     {
                         eprintln!("job {} token registration failed: {error}", job.id);
-                        if let Err(write_error) =
-                            store
-                                .queue
-                                .finish(&job.id, false, Some("worker registration failed"))
-                        {
+                        if let Err(write_error) = store.queue.record_worker_outcome(
+                            &job.id,
+                            WorkerOutcome::Failed("worker registration failed"),
+                        ) {
                             eprintln!("job {} terminal state write failed: {write_error}", job.id);
                         }
                         continue;
@@ -445,49 +440,17 @@ mod linux {
                     if let Ok(mut guard) = store.running.lock() {
                         *guard = None;
                     }
-                    let detail = outcome
-                        .as_ref()
-                        .err()
-                        .map(|e| bounded_detail(&e.to_string()));
-                    let finished = match (store.queue.get(&job.id), &outcome) {
-                        (Ok(Some(current)), Ok(RunOutcome::Cancelled))
-                            if current.state == JobState::Cancelling =>
-                        {
-                            store.queue.acknowledge_cancel(&job.id)
-                        }
-                        (Ok(Some(current)), Ok(RunOutcome::Completed))
-                            if current.state == JobState::Cancelling =>
-                        {
-                            store.queue.finish_after_cancel(
-                                &job.id,
-                                true,
-                                Some("provider completed before cancellation"),
-                            )
-                        }
-                        (Ok(Some(current)), Err(_)) if current.state == JobState::Cancelling => {
-                            store
-                                .queue
-                                .finish_after_cancel(&job.id, false, detail.as_deref())
-                        }
-                        (Ok(Some(_)), Ok(RunOutcome::Completed)) => {
-                            store.queue.finish(&job.id, true, None)
-                        }
-                        (Ok(Some(_)), Ok(RunOutcome::Cancelled)) => store.queue.finish(
+                    let finished = match outcome {
+                        Ok(RunOutcome::Completed) => store
+                            .queue
+                            .record_worker_outcome(&job.id, WorkerOutcome::Completed),
+                        Ok(RunOutcome::Cancelled) => store
+                            .queue
+                            .record_worker_outcome(&job.id, WorkerOutcome::Cancelled),
+                        Err(error) => store.queue.record_worker_outcome(
                             &job.id,
-                            false,
-                            Some("backend cancelled without a store cancellation request"),
+                            WorkerOutcome::Failed(&bounded_detail(&error.to_string())),
                         ),
-                        (Ok(Some(_)), Err(_)) => {
-                            store.queue.finish(&job.id, false, detail.as_deref())
-                        }
-                        (Err(error), _) => {
-                            eprintln!("job {} state read failed: {error}", job.id);
-                            continue;
-                        }
-                        (Ok(None), _) => {
-                            eprintln!("job {} disappeared", job.id);
-                            continue;
-                        }
                     };
                     if let Err(error) = finished {
                         eprintln!("job {} terminal state write failed: {error}", job.id);
@@ -876,6 +839,75 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn snapshot_over_ipc_includes_older_active_jobs() {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let queue = JobQueue::open(&root.join("jobs.sqlite")).unwrap();
+            let history = queue
+                .enqueue("history", Backend::Flatpak, Action::Install)
+                .unwrap();
+            queue.start_next().unwrap();
+            queue.finish(&history.id, true, None).unwrap();
+            let oldest_active = queue
+                .enqueue("active", Backend::Compatforge, Action::Install)
+                .unwrap();
+            queue.start_next().unwrap();
+            for index in 0..64 {
+                queue
+                    .enqueue(
+                        &format!("pending-{index}"),
+                        Backend::Compatforge,
+                        Action::Install,
+                    )
+                    .unwrap();
+            }
+            let store = Arc::new(Store {
+                catalogue: Catalog {
+                    schema_version: 1,
+                    entries: Vec::new(),
+                },
+                queue,
+                cache: VerifiedCache::open(&root.join("cache")).unwrap(),
+                compat: CompatForgeClient::system(&root.join("requests")),
+                notify: Notify::new(),
+                running: Mutex::new(None),
+            });
+            let token = CancellationToken::new();
+            register_running_token(&store.queue, &store.running, &oldest_active, &token).unwrap();
+            handle(
+                &store,
+                StoreRequest::Cancel {
+                    request_id: "cancel-1".into(),
+                    job_id: oldest_active.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(token.is_cancelled());
+
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let exchange = tokio::spawn(serve_connection(store, server));
+            let mut request = serde_json::to_vec(&json!({
+                "schemaVersion": 1, "requestId": "snapshot-1", "operation": "snapshot", "payload": {}
+            })).unwrap();
+            request.push(b'\n');
+            client.write_all(&request).await.unwrap();
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).await.unwrap();
+            exchange.await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["requestId"], "snapshot-1");
+            assert_eq!(reply["result"]["jobsHasMore"], true);
+            let jobs = reply["result"]["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 65);
+            assert_eq!(jobs[0]["id"], oldest_active.id);
+            assert_eq!(jobs[0]["state"], "cancelling");
+            assert_eq!(jobs[64]["appId"], "pending-63");
+            assert_eq!(jobs[64]["state"], "queued");
+        }
 
         #[test]
         fn cancellation_between_start_and_token_registration_is_delivered() {

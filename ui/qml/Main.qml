@@ -73,6 +73,15 @@ ApplicationWindow {
         return String(permissions)
     }
     function statusLabel(state) { return labels[state] || state || labels.unknown }
+    function compatibilityLabel(compatibility) {
+        switch (compatibility ? compatibility.status : "") {
+        case "tested": return labels.compatibilityPassed
+        case "limited": return labels.compatibilityLimited
+        case "failed": return labels.compatibilityFailed
+        case "unknown": return labels.compatibilityUnknown
+        default: return labels.notTested
+        }
+    }
     function displayedError() { return storeBridge.error ? (labels[storeBridge.error] || storeBridge.error) : "" }
     function openDetails(entry) { selectedEntry = entry; details.open() }
 
@@ -350,6 +359,14 @@ ApplicationWindow {
                         width: queueScroll.availableWidth
                         spacing: 10
                         SafeLabel { visible: root.jobs.length === 0; text: root.labels.emptyQueue; color: "#a9bed8" }
+                        SafeLabel {
+                            objectName: "queueHistoryNotice"
+                            visible: root.state.jobsHasMore === true
+                            text: root.labels.jobHistoryTruncated
+                            color: "#a9bed8"
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
                         Repeater {
                             objectName: "queueRepeater"
                             model: root.jobs
@@ -474,7 +491,7 @@ ApplicationWindow {
                         [root.labels.origin, root.selectedEntry.origin || root.labels.unknown],
                         [root.labels.backend, root.backendLabel(root.backendKey(root.selectedEntry))],
                         [root.labels.permissions, root.permissionList(root.selectedEntry) || root.labels.noPermissions],
-                        [root.labels.compatibility, root.selectedEntry.compatibility ? (root.selectedEntry.compatibility.status || root.labels.notTested) : root.labels.notTested],
+                        [root.labels.compatibility, root.compatibilityLabel(root.selectedEntry.compatibility)],
                         [root.labels.evidence, root.selectedEntry.compatibility ? (root.selectedEntry.compatibility.evidence || root.labels.notTested) : root.labels.notTested]
                     ] : []
                     delegate: ColumnLayout {

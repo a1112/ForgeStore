@@ -1,12 +1,46 @@
 #!/usr/bin/env python3
-"""Sign local candidate targets; copy only public TUF metadata and catalogue into source."""
+"""Sign local candidate targets and publish metadata, catalogue and reviewed receipts."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+RECEIPT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,239}\.acceptance\.json\Z")
+
+
+def public_targets(input_targets: Path, signed_targets: dict) -> dict[str, bytes]:
+    catalogue = input_targets / "catalogue.json"
+    if catalogue.is_symlink() or not catalogue.is_file():
+        raise ValueError("public catalogue must be a regular file")
+    payloads = {catalogue.name: catalogue.read_bytes()}
+    receipt_names = set()
+    for entry in json.loads(payloads[catalogue.name])["entries"]:
+        evidence = entry.get("compatibility", {}).get("evidence")
+        if isinstance(evidence, str):
+            name = evidence.partition("#")[0]
+            if name.endswith(".acceptance.json"):
+                if not RECEIPT_NAME.fullmatch(name) or ".." in name:
+                    raise ValueError("invalid public acceptance receipt name")
+                receipt_names.add(name)
+    for name in sorted(receipt_names):
+        receipt = input_targets / name
+        if receipt.is_symlink() or not receipt.is_file():
+            raise ValueError(f"public acceptance receipt must be a regular file: {name}")
+        payloads[name] = receipt.read_bytes()
+
+    files = {}
+    for name, data in payloads.items():
+        digest = hashlib.sha256(data).hexdigest()
+        target = signed_targets.get(name)
+        if target is None or target["length"] != len(data) or target["hashes"]["sha256"] != digest:
+            raise ValueError(f"public target differs from signed metadata: {name}")
+        files[f"{digest}.{name}"] = data
+    return files
 
 
 def sign(tuftool: Path, root_metadata: Path, private_key: Path, input_targets: Path,
@@ -25,14 +59,23 @@ def sign(tuftool: Path, root_metadata: Path, private_key: Path, input_targets: P
                "--targets-expires", expires, "--targets-version", str(version),
                "--timestamp-expires", expires, "--timestamp-version", str(version)]
     subprocess.run(command, check=True)
-    catalogue = input_targets / "catalogue.json"
-    digest = hashlib.sha256(catalogue.read_bytes()).hexdigest()
-    (public_output / "metadata").mkdir(parents=True)
-    (public_output / "targets").mkdir()
-    for name in ("1.root.json", f"{version}.targets.json", f"{version}.snapshot.json", "timestamp.json"):
-        shutil.copyfile(private_output / "metadata" / name, public_output / "metadata" / name)
-    shutil.copyfile(root_metadata, public_output / "trusted-root.json")
-    shutil.copyfile(catalogue, public_output / "targets" / f"{digest}.catalogue.json")
+    metadata = private_output / "metadata"
+    targets_name = f"{version}.targets.json"
+    signed_targets = json.loads((metadata / targets_name).read_bytes())["signed"]["targets"]
+    payloads = public_targets(input_targets, signed_targets)
+    public_output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".forge-store-tuf-", dir=public_output.parent) as directory:
+        stage = Path(directory) / "tuf"
+        (stage / "metadata").mkdir(parents=True)
+        (stage / "targets").mkdir()
+        for name in ("1.root.json", targets_name, f"{version}.snapshot.json", "timestamp.json"):
+            shutil.copyfile(metadata / name, stage / "metadata" / name)
+        shutil.copyfile(root_metadata, stage / "trusted-root.json")
+        for name, data in payloads.items():
+            (stage / "targets" / name).write_bytes(data)
+        if public_output.exists():
+            raise FileExistsError("choose a fresh public output directory")
+        stage.rename(public_output)
 
 
 def main() -> int:

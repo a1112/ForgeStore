@@ -12,6 +12,10 @@ pub enum QueueError {
     Poisoned,
     #[error("unknown job or invalid state transition")]
     InvalidTransition,
+    #[error("job not found")]
+    JobNotFound,
+    #[error("package transaction cannot be cancelled after starting")]
+    PackageTransactionRunning,
     #[error("invalid application ID")]
     InvalidAppId,
 }
@@ -39,6 +43,12 @@ pub enum JobState {
     Interrupted,
     Succeeded,
     Failed,
+    Cancelled,
+}
+
+pub enum WorkerOutcome<'a> {
+    Completed,
+    Failed(&'a str),
     Cancelled,
 }
 
@@ -125,6 +135,15 @@ fn row_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 
 const COLUMNS: &str = "id,app_id,backend,action,state,detail";
 
+fn find_job(conn: &Connection, id: &str) -> rusqlite::Result<Option<Job>> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM jobs WHERE id=?1"),
+        [id],
+        row_job,
+    )
+    .optional()
+}
+
 impl JobQueue {
     pub fn open(path: &Path) -> Result<Self, QueueError> {
         let conn = Connection::open(path)?;
@@ -171,8 +190,7 @@ impl JobQueue {
 
     pub fn get(&self, id: &str) -> Result<Option<Job>, QueueError> {
         let conn = self.lock()?;
-        let mut statement = conn.prepare(&format!("SELECT {COLUMNS} FROM jobs WHERE id=?1"))?;
-        Ok(statement.query_row([id], row_job).optional()?)
+        Ok(find_job(&conn, id)?)
     }
 
     pub fn list(&self) -> Result<Vec<Job>, QueueError> {
@@ -183,19 +201,34 @@ impl JobQueue {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Keep every active job, then fill the remaining slots with the newest history.
+    /// Return the selected jobs in enqueue order and whether any history was omitted.
     pub fn list_recent(&self, limit: usize) -> Result<(Vec<Job>, bool), QueueError> {
         if !(1..=256).contains(&limit) {
             return Err(QueueError::InvalidTransition);
         }
-        let conn = self.lock()?;
-        let total: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?;
-        let mut statement = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM jobs ORDER BY sequence DESC LIMIT ?1"
-        ))?;
-        let rows = statement.query_map([limit as i64], row_job)?;
-        let mut recent = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        recent.reverse();
-        Ok((recent, total > limit as i64))
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let total: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?;
+        let visible = {
+            let mut statement = transaction.prepare(&format!(
+                "WITH active_jobs AS (
+                     SELECT sequence FROM jobs WHERE state IN ('queued','running','cancelling')
+                 ), recent_history AS (
+                     SELECT sequence FROM jobs WHERE sequence NOT IN (SELECT sequence FROM active_jobs)
+                     ORDER BY sequence DESC LIMIT MAX(?1 - (SELECT COUNT(*) FROM active_jobs), 0)
+                 )
+                 SELECT {COLUMNS} FROM jobs WHERE sequence IN (
+                     SELECT sequence FROM active_jobs UNION ALL SELECT sequence FROM recent_history
+                 ) ORDER BY sequence"
+            ))?;
+            let rows = statement.query_map([limit as i64], row_job)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        transaction.commit()?;
+        let has_more = total > visible.len() as i64;
+        Ok((visible, has_more))
     }
 
     pub fn start_next(&self) -> Result<Option<Job>, QueueError> {
@@ -206,16 +239,61 @@ impl JobQueue {
     }
 
     pub fn cancel(&self, id: &str) -> Result<(), QueueError> {
-        let count = self.lock()?.execute(
-            "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled'\
-            WHEN 'running' THEN 'cancelling' END WHERE id=?1 AND state IN ('queued','running')",
+        let conn = self.lock()?;
+        let count = conn.execute(
+            "UPDATE jobs SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END
+             WHERE id=?1 AND (state='queued' OR (state='running' AND backend<>'forge-package'))",
             [id],
         )?;
         if count == 1 {
-            Ok(())
-        } else {
-            Err(QueueError::InvalidTransition)
+            return Ok(());
         }
+        let error = match find_job(&conn, id)? {
+            None => QueueError::JobNotFound,
+            Some(Job {
+                backend: Backend::ForgePackage,
+                state: JobState::Running,
+                ..
+            }) => QueueError::PackageTransactionRunning,
+            Some(_) => QueueError::InvalidTransition,
+        };
+        Err(error)
+    }
+
+    /// Record the worker's observed outcome against the state at the time of the write.
+    pub fn record_worker_outcome(
+        &self,
+        id: &str,
+        outcome: WorkerOutcome<'_>,
+    ) -> Result<(), QueueError> {
+        let (state, running_detail, cancelling_detail) = match outcome {
+            WorkerOutcome::Completed => (
+                "succeeded",
+                None,
+                Some("provider completed before cancellation"),
+            ),
+            WorkerOutcome::Failed(detail) if detail.len() <= 4096 => {
+                ("failed", Some(detail), Some(detail))
+            }
+            WorkerOutcome::Failed(_) => return Err(QueueError::InvalidTransition),
+            WorkerOutcome::Cancelled => (
+                "cancelled",
+                Some("backend cancelled without a store cancellation request"),
+                None,
+            ),
+        };
+        // SQLite evaluates both assignments against the old state in this single update.
+        let count = self.lock()?.execute(
+            "UPDATE jobs SET
+                state=CASE WHEN state='running' AND ?2='cancelled' THEN 'failed' ELSE ?2 END,
+                detail=CASE WHEN state='cancelling' THEN ?4 ELSE ?3 END
+             WHERE id=?1 AND state IN ('running','cancelling')",
+            params![id, state, running_detail, cancelling_detail],
+        )?;
+        if count != 1 {
+            return Err(QueueError::InvalidTransition);
+        }
+        Ok(())
     }
 
     pub fn acknowledge_cancel(&self, id: &str) -> Result<(), QueueError> {

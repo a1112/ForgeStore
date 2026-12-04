@@ -37,6 +37,10 @@ def collect(args) -> dict[str, tuple[Path, str]]:
         ui / "share/icons/hicolor/scalable/apps/forge-store.svg")
     add("/usr/share/forge-store/ui-manifest-v1.json", ui / "share/forge-store/ui-manifest-v1.json")
     for version, source in (("tuf", args.candidate_v1), ("tuf-v2", args.candidate_v2)):
+        if (not (source / "trusted-root.json").is_file()
+                or not (source / "metadata/timestamp.json").is_file()
+                or not any(path.is_file() for path in (source / "targets").glob("*.catalogue.json"))):
+            raise ValueError(f"missing TUF input for {version}")
         for path in sorted(source.rglob("*")):
             if path.is_file():
                 add("/usr/share/forge-store/" + version + "/" + path.relative_to(source).as_posix(), path)
@@ -49,6 +53,8 @@ def collect(args) -> dict[str, tuple[Path, str]]:
     add("/usr/share/forge-store/flatpak/fixture-public.gpg", args.flatpak_dir / "forge-store-fixture-public.gpg")
     for version in ("repo-v1", "repo-v2"):
         source = args.flatpak_dir / version
+        if not (source / "config").is_file():
+            raise ValueError(f"missing Flatpak repository config for {version}")
         if any(path.is_symlink() for path in source.rglob("*")):
             raise ValueError("Flatpak repository has a symlink")
         for path in sorted(source.rglob("*")):
