@@ -23,7 +23,11 @@ mod linux {
     use forge_store_core::queue::{
         Action, Backend, Job, JobQueue, JobState, QueueError, WorkerOutcome,
     };
-    use forge_store_core::service_api::{parse_request, response, StoreRequest, MAX_LINE_BYTES};
+    use forge_store_core::service_api::{
+        encode_reply, parse_request, user_socket_path, ApiError, BackendStatus, ErrorCode,
+        InstalledApplication, JobReceipt, ServiceError, StoreBackends, StoreRequest, StoreSnapshot,
+        MAX_LINE_BYTES,
+    };
     use forge_store_core::trusted_catalogue::TrustedCatalogue;
     use serde_json::{json, Value};
     use std::os::unix::fs::FileTypeExt;
@@ -41,6 +45,7 @@ mod linux {
         state: PathBuf,
         cache: PathBuf,
         socket: PathBuf,
+        fixture_provider: Option<PathBuf>,
     }
     impl Paths {
         fn from_args() -> Result<Self, String> {
@@ -55,6 +60,7 @@ mod linux {
                     state: root.join("state"),
                     cache: root.join("cache"),
                     socket: root.join("runtime/store.sock"),
+                    fixture_provider: Some(root.join("bin/compatforge-cli")),
                 });
             }
             if args.len() != 1 {
@@ -64,14 +70,15 @@ mod linux {
             let runtime = PathBuf::from(
                 std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is unavailable")?,
             );
-            if !home.is_absolute() || !runtime.is_absolute() {
+            if !home.is_absolute() {
                 return Err("invalid HOME or runtime path".into());
             }
             Ok(Self {
                 share: PathBuf::from("/usr/share/forge-store"),
                 state: home.join(".local/state/forge-store"),
                 cache: home.join(".cache/forge-store"),
-                socket: runtime.join("forge-store/store.sock"),
+                socket: user_socket_path(&runtime).ok_or("invalid HOME or runtime path")?,
+                fixture_provider: None,
             })
         }
     }
@@ -81,6 +88,7 @@ mod linux {
         queue: JobQueue,
         cache: VerifiedCache,
         compat: CompatForgeClient,
+        fixture_mode: bool,
         notify: Notify,
         running: Mutex<Option<(String, CancellationToken)>>,
     }
@@ -94,6 +102,7 @@ mod linux {
     pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let paths = Paths::from_args()?;
         private_directory(&paths.state)?;
+        let _instance = lock_instance(&paths.state)?;
         prepare_cache_directory(&paths.cache)?;
         let socket_dir = paths.socket.parent().ok_or("invalid socket path")?;
         private_directory(socket_dir)?;
@@ -108,11 +117,17 @@ mod linux {
             &paths.state.join("tuf-datastore"),
         )
         .await?;
+        let requests = paths.cache.join("requests");
+        let compat = match &paths.fixture_provider {
+            Some(executable) => CompatForgeClient::new(executable, &requests),
+            None => CompatForgeClient::system(&requests),
+        };
         let store = Arc::new(Store {
             catalogue,
             queue: JobQueue::open(&paths.state.join("jobs.sqlite"))?,
             cache: VerifiedCache::open(&paths.cache)?,
-            compat: CompatForgeClient::system(&paths.cache.join("requests")),
+            compat,
+            fixture_mode: paths.fixture_provider.is_some(),
             notify: Notify::new(),
             running: Mutex::new(None),
         });
@@ -151,6 +166,21 @@ mod linux {
         Ok(())
     }
 
+    fn lock_instance(state: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(state.join("service.lock"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(lock)
+    }
+
     fn prepare_cache_directory(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         private_directory(path.parent().ok_or("cache path has no parent")?)?;
         private_directory(path)
@@ -172,46 +202,62 @@ mod linux {
                 .read_until(b'\n', &mut line)
                 .await?;
         }
-        let result = match parse_request(&line) {
+        let (id, result) = match parse_request(&line) {
             Ok(request) => {
                 let id = request.request_id().to_string();
-                let output = handle(&store, request).await;
-                response(&id, output.clone())
+                (id, handle(&store, request).await)
             }
-            Err(_) => response(
-                "invalid",
-                Err(("invalid-request", "Malformed or unsupported request")),
+            Err(ApiError::UnsupportedVersion { request_id, .. }) => (
+                request_id,
+                Err(ServiceError::new(
+                    ErrorCode::UnsupportedVersion,
+                    "Store supports schemaVersion 1",
+                )),
+            ),
+            Err(_) => (
+                "invalid".into(),
+                Err(ServiceError::new(
+                    ErrorCode::InvalidRequest,
+                    "Malformed or unsupported request",
+                )),
             ),
         };
-        let mut encoded = serde_json::to_vec(&result)?;
-        if encoded.len() + 1 > 1024 * 1024 {
-            let id = result
-                .get("requestId")
-                .and_then(Value::as_str)
-                .unwrap_or("invalid");
-            encoded = serde_json::to_vec(&response(
-                id,
-                Err(("snapshot-too-large", "Snapshot exceeds client limit")),
-            ))?;
-        }
-        encoded.push(b'\n');
+        let encoded = match encode_reply(&id, result) {
+            Err(ApiError::FrameTooLarge) => encode_reply::<()>(
+                &id,
+                Err(ServiceError::new(
+                    ErrorCode::SnapshotTooLarge,
+                    "Snapshot exceeds client limit",
+                )),
+            ),
+            result => result,
+        }?;
         stream.write_all(&encoded).await?;
         Ok(())
     }
 
-    async fn handle(
-        store: &Store,
-        request: StoreRequest,
-    ) -> Result<Value, (&'static str, &'static str)> {
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum StoreResult<'a> {
+        Snapshot(StoreSnapshot<&'a Catalog>),
+        Job(JobReceipt),
+    }
+
+    async fn handle(store: &Store, request: StoreRequest) -> Result<StoreResult<'_>, ServiceError> {
         match request {
-            StoreRequest::Snapshot { .. } => snapshot(store).await,
+            StoreRequest::Snapshot { .. } => snapshot(store).await.map(StoreResult::Snapshot),
             StoreRequest::Enqueue { app_id, action, .. } => {
                 let entry = store
                     .catalogue
                     .entries
                     .iter()
                     .find(|entry| entry.id == app_id)
-                    .ok_or(("not-found", "Application is absent from signed catalogue"))?;
+                    .ok_or_else(|| {
+                        ServiceError::new(
+                            ErrorCode::NotFound,
+                            "Application is absent from signed catalogue",
+                        )
+                    })?;
                 let backend = match &entry.delivery {
                     Delivery::Compatforge { .. } => Backend::Compatforge,
                     Delivery::Flatpak { .. } => Backend::Flatpak,
@@ -222,24 +268,33 @@ mod linux {
                     (Backend::Flatpak, Action::Rollback)
                         | (Backend::ForgePackage, Action::Uninstall)
                 ) {
-                    return Err(("unsupported", "Backend does not support this action"));
+                    return Err(ServiceError::new(
+                        ErrorCode::Unsupported,
+                        "Backend does not support this action",
+                    ));
                 }
-                let job = store
-                    .queue
-                    .enqueue(&app_id, backend, action)
-                    .map_err(|_| ("conflict", "Application already has an active operation"))?;
+                let job = store.queue.enqueue(&app_id, backend, action).map_err(|_| {
+                    ServiceError::new(
+                        ErrorCode::Conflict,
+                        "Application already has an active operation",
+                    )
+                })?;
                 store.notify.notify_one();
-                Ok(json!({"jobId":job.id}))
+                Ok(StoreResult::Job(JobReceipt { job_id: job.id }))
             }
             StoreRequest::Cancel { job_id, .. } => {
                 store.queue.cancel(&job_id).map_err(|error| match error {
-                    QueueError::JobNotFound => ("not-found", "Job not found"),
-                    QueueError::PackageTransactionRunning => (
-                        "unsupported",
+                    QueueError::JobNotFound => {
+                        ServiceError::new(ErrorCode::NotFound, "Job not found")
+                    }
+                    QueueError::PackageTransactionRunning => ServiceError::new(
+                        ErrorCode::Unsupported,
                         "Package transaction cannot be cancelled after starting",
                     ),
-                    QueueError::InvalidTransition => ("conflict", "Job is not cancellable"),
-                    _ => ("internal", "Queue unavailable"),
+                    QueueError::InvalidTransition => {
+                        ServiceError::new(ErrorCode::Conflict, "Job is not cancellable")
+                    }
+                    _ => ServiceError::new(ErrorCode::Internal, "Queue unavailable"),
                 })?;
                 if let Ok(guard) = store.running.lock() {
                     if let Some((id, token)) = guard.as_ref() {
@@ -248,52 +303,65 @@ mod linux {
                         }
                     }
                 }
-                Ok(json!({"jobId":job_id}))
+                Ok(StoreResult::Job(JobReceipt { job_id }))
             }
             StoreRequest::Retry { job_id, .. } => {
                 let job = store
                     .queue
                     .retry(&job_id)
-                    .map_err(|_| ("conflict", "Job is not retryable"))?;
+                    .map_err(|_| ServiceError::new(ErrorCode::Conflict, "Job is not retryable"))?;
                 store.notify.notify_one();
-                Ok(json!({"jobId":job.id}))
+                Ok(StoreResult::Job(JobReceipt { job_id: job.id }))
             }
         }
     }
 
-    async fn snapshot(store: &Store) -> Result<Value, (&'static str, &'static str)> {
-        let (visible, jobs_has_more) = store
+    async fn snapshot(store: &Store) -> Result<StoreSnapshot<&Catalog>, ServiceError> {
+        let (mut jobs, jobs_has_more) = store
             .queue
             .list_recent(64)
-            .map_err(|_| ("storage", "Job database is unavailable"))?;
-        let jobs = visible
-            .into_iter()
-            .map(|job| {
-                json!({
-            "id":job.id,"appId":job.app_id,"backend":backend_name(job.backend),
-            "action":action_name(job.action),"state":state_name(job.state),
-            "detail":job.detail.as_deref().map(|text| bounded_text(text, 512))})
-            })
-            .collect::<Vec<_>>();
+            .map_err(|_| ServiceError::new(ErrorCode::Storage, "Job database is unavailable"))?;
+        for job in &mut jobs {
+            if let Some(detail) = &mut job.detail {
+                *detail = bounded_text(detail, 512);
+            }
+        }
         let (compat, flatpak, package) = tokio::join!(
             probe_compat(store),
             probe_flatpak(store),
             probe_package(store)
         );
-        let mut installed = Vec::new();
-        installed.extend(compat.1);
+        let (compatforge, mut installed, compat_reason) = compat;
         installed.extend(flatpak.1);
         installed.extend(package.1);
-        Ok(
-            json!({"catalogue":store.catalogue,"jobs":jobs,"jobsHasMore":jobs_has_more,"installed":installed,"backends":{
-                "compatforge":{"available":compat.0,"reason":compat.2},
-                "flatpak":{"available":flatpak.0,"reason":if flatpak.0 { "" } else { "Flatpak unavailable" }},
-                "forgePackage":{"available":package.0,"reason":if package.0 { "" } else { "ForgeOS package service unavailable" }}
-            }}),
-        )
+        Ok(StoreSnapshot {
+            catalogue: &store.catalogue,
+            jobs,
+            jobs_has_more,
+            installed,
+            backends: StoreBackends {
+                compatforge: BackendStatus {
+                    available: compatforge,
+                    reason: compat_reason,
+                },
+                flatpak: BackendStatus {
+                    available: flatpak.0,
+                    reason: if flatpak.0 { "" } else { "Flatpak unavailable" }.into(),
+                },
+                forge_package: BackendStatus {
+                    available: package.0,
+                    reason: if package.0 {
+                        ""
+                    } else {
+                        "ForgeOS package service unavailable"
+                    }
+                    .into(),
+                },
+            },
+        })
     }
 
-    async fn probe_compat(store: &Store) -> (bool, Vec<Value>, String) {
+    async fn probe_compat(store: &Store) -> (bool, Vec<InstalledApplication>, String) {
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             store.compat.operation("applications.list", json!({})),
@@ -317,18 +385,29 @@ mod linux {
                 "CompatForge applications.list has an invalid result schema".into(),
             );
         };
-        let installed = records.iter().filter_map(|record| {
-            let id = record.get("application")?.get("id")?.as_str()?;
-            if !store.catalogue.entries.iter().any(|entry|
-                entry.id == id && matches!(entry.delivery, Delivery::Compatforge { .. })) { return None; }
-            let (version, can_rollback) = compatforge_selected_install(record, id)?;
-            Some(json!({"appId":id,"backend":"compatforge","version":version,"canRollback":can_rollback}))
-        }).collect();
+        let installed = records
+            .iter()
+            .filter_map(|record| {
+                let id = record.get("application")?.get("id")?.as_str()?;
+                if !store.catalogue.entries.iter().any(|entry| {
+                    entry.id == id && matches!(entry.delivery, Delivery::Compatforge { .. })
+                }) {
+                    return None;
+                }
+                let (version, can_rollback) = compatforge_selected_install(record, id)?;
+                Some(InstalledApplication {
+                    app_id: id.into(),
+                    backend: Backend::Compatforge,
+                    version,
+                    can_rollback,
+                })
+            })
+            .collect();
         (true, installed, String::new())
     }
 
-    async fn probe_flatpak(store: &Store) -> (bool, Vec<Value>) {
-        if !Path::new("/usr/bin/flatpak").is_file() {
+    async fn probe_flatpak(store: &Store) -> (bool, Vec<InstalledApplication>) {
+        if store.fixture_mode || !Path::new("/usr/bin/flatpak").is_file() {
             return (false, Vec::new());
         }
         let remotes = tokio::time::timeout(
@@ -374,17 +453,31 @@ mod linux {
         let Ok(rows) = parse_flatpak_list(&result.stdout) else {
             return (false, Vec::new());
         };
-        let installed = store.catalogue.entries.iter().filter_map(|entry| {
-            let Delivery::Flatpak { remote, reference } = &entry.delivery else { return None; };
-            let row = rows.iter().find(|row| flatpak_record_matches(row, reference, remote))?;
-            let version = row.get("version").and_then(Value::as_str).unwrap_or("");
-            Some(json!({"appId":entry.id,"backend":"flatpak","version":version,"canRollback":false}))
-        }).collect();
+        let installed = store
+            .catalogue
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let Delivery::Flatpak { remote, reference } = &entry.delivery else {
+                    return None;
+                };
+                let row = rows
+                    .iter()
+                    .find(|row| flatpak_record_matches(row, reference, remote))?;
+                let version = row.get("version").and_then(Value::as_str).unwrap_or("");
+                Some(InstalledApplication {
+                    app_id: entry.id.clone(),
+                    backend: Backend::Flatpak,
+                    version: version.into(),
+                    can_rollback: false,
+                })
+            })
+            .collect();
         (true, installed)
     }
 
-    async fn probe_package(store: &Store) -> (bool, Vec<Value>) {
-        if !Path::new("/run/forge-package/forge-package.sock").exists() {
+    async fn probe_package(store: &Store) -> (bool, Vec<InstalledApplication>) {
+        if store.fixture_mode || !Path::new("/run/forge-package/forge-package.sock").exists() {
             return (false, Vec::new());
         }
         let request = PackageRequest::list(&format!("store-{}", uuid::Uuid::new_v4())).unwrap();
@@ -410,10 +503,12 @@ mod linux {
                 };
                 let active = app.get("active")?.as_str()?;
                 let version = package_display_version(active, &artifact.sha256, &entry.version)?;
-                Some(
-                    json!({"appId":id,"backend":"forge-package","version":version,
-                "canRollback":app.get("previous").is_some_and(|v| !v.is_null())}),
-                )
+                Some(InstalledApplication {
+                    app_id: id.into(),
+                    backend: Backend::ForgePackage,
+                    version,
+                    can_rollback: app.get("previous").is_some_and(|v| !v.is_null()),
+                })
             })
             .collect();
         (true, installed)
@@ -497,12 +592,13 @@ mod linux {
             Delivery::Compatforge { artifact, .. } => {
                 run_compat(store, entry, artifact, job.action, cancel).await
             }
-            Delivery::Flatpak { remote, reference } => {
+            Delivery::Flatpak { remote, reference } if !store.fixture_mode => {
                 run_flatpak(remote, reference, job.action, cancel).await
             }
-            Delivery::ForgePackage { artifact } => {
+            Delivery::ForgePackage { artifact } if !store.fixture_mode => {
                 run_package(store, entry, artifact, job.action, cancel).await
             }
+            _ => Err("system package backends are unavailable in fixture mode".into()),
         }
     }
 
@@ -809,33 +905,6 @@ mod linux {
         message[..end].to_string()
     }
 
-    fn backend_name(value: Backend) -> &'static str {
-        match value {
-            Backend::Compatforge => "compatforge",
-            Backend::Flatpak => "flatpak",
-            Backend::ForgePackage => "forge-package",
-        }
-    }
-    fn action_name(value: Action) -> &'static str {
-        match value {
-            Action::Install => "install",
-            Action::Update => "update",
-            Action::Uninstall => "uninstall",
-            Action::Rollback => "rollback",
-        }
-    }
-    fn state_name(value: JobState) -> &'static str {
-        match value {
-            JobState::Queued => "queued",
-            JobState::Running => "running",
-            JobState::Cancelling => "cancelling",
-            JobState::Interrupted => "interrupted",
-            JobState::Succeeded => "succeeded",
-            JobState::Failed => "failed",
-            JobState::Cancelled => "cancelled",
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -870,7 +939,11 @@ mod linux {
                 },
                 queue,
                 cache: VerifiedCache::open(&root.join("cache")).unwrap(),
-                compat: CompatForgeClient::system(&root.join("requests")),
+                compat: CompatForgeClient::new(
+                    &root.join("absent-provider"),
+                    &root.join("requests"),
+                ),
+                fixture_mode: true,
                 notify: Notify::new(),
                 running: Mutex::new(None),
             });

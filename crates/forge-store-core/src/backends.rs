@@ -114,14 +114,10 @@ pub struct CompatForgeClient {
 
 impl CompatForgeClient {
     pub fn system(request_dir: &Path) -> Self {
-        Self {
-            executable: PathBuf::from("/usr/bin/compatforge-cli"),
-            request_dir: request_dir.to_path_buf(),
-        }
+        Self::new(Path::new("/usr/bin/compatforge-cli"), request_dir)
     }
 
-    #[cfg(test)]
-    pub fn for_test(executable: &Path, request_dir: &Path) -> Self {
+    pub fn new(executable: &Path, request_dir: &Path) -> Self {
         Self {
             executable: executable.to_path_buf(),
             request_dir: request_dir.to_path_buf(),
@@ -842,7 +838,7 @@ mod provider_preflight_tests {
         ))
         .unwrap();
         report["sourceDirty"] = json!(false);
-        let client = CompatForgeClient::for_test(&executable, &root.path().join("requests"));
+        let client = CompatForgeClient::new(&executable, &root.path().join("requests"));
         (root, client, report)
     }
 
@@ -929,10 +925,7 @@ mod provider_preflight_tests {
         std::fs::write(&client.executable, fixture_script(root.path(), "legacy")).unwrap();
         for candidate in [
             client,
-            CompatForgeClient::for_test(
-                &root.path().join("missing"),
-                &root.path().join("requests"),
-            ),
+            CompatForgeClient::new(&root.path().join("missing"), &root.path().join("requests")),
         ] {
             let error = candidate.preflight().await.unwrap_err();
             assert!(matches!(
@@ -1007,7 +1000,7 @@ mod provider_preflight_tests {
         let expected =
             std::env::var("FORGE_CONTRACT_TEST_EXPECT_CODE").expect("expected failure code");
         let root = tempfile::tempdir().unwrap();
-        let client = CompatForgeClient::for_test(Path::new(&cli), &root.path().join("requests"));
+        let client = CompatForgeClient::new(Path::new(&cli), &root.path().join("requests"));
         let BackendError::Provider(error) = client.preflight().await.unwrap_err() else {
             panic!("expected provider rejection");
         };

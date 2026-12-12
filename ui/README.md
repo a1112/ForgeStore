@@ -5,6 +5,9 @@ The native Qt 6 window talks only to the per-user ForgeStore service at
 work inside the UI process. Closing and reopening the window keeps service
 jobs and their state intact.
 
+The [versioned socket contract](../contracts/store-ipc-v1.md) documents the same
+operations and authorization used by the independent `forge-store-ctl` client.
+
 Build with CMake and Qt 6 Core, Network, Qml, Quick, QuickControls2 and Test:
 
 ```sh
